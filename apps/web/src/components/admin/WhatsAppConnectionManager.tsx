@@ -28,6 +28,7 @@ interface WhatsAppStatusResponse {
   isBanned?: boolean;
   banReason?: string | null;
   bannedAt?: string | null;
+  lastError?: string | null;
 }
 
 interface WhatsAppConnectionManagerProps {
@@ -142,6 +143,11 @@ export function WhatsAppConnectionManager({ isOpen, onClose }: WhatsAppConnectio
                 <QrCode className="w-3.5 h-3.5" />
                 غير مقترن - بانتظار مسح الـ QR
               </Badge>
+            ) : isConnecting ? (
+              <Badge variant="warning" className="px-3 py-1 text-xs font-bold gap-1 bg-sky-100 text-sky-800 border-sky-200">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                جاري الاتصال وتوليد رمز QR...
+              </Badge>
             ) : (
               <Badge variant="error" className="px-3 py-1 text-xs font-bold gap-1 bg-slate-200 text-slate-800 border-slate-300">
                 <AlertCircle className="w-3.5 h-3.5" />
@@ -237,10 +243,28 @@ export function WhatsAppConnectionManager({ isOpen, onClose }: WhatsAppConnectio
         )}
 
         {/* Connecting Skeleton */}
-        {!isConnected && !statusData.qr && isConnecting && (
+        {!isBanned && !isConnected && !statusData.qr && isConnecting && (
           <div className="text-center py-6 space-y-3">
             <Skeleton className="w-56 h-56 rounded-2xl mx-auto" />
             <Skeleton className="h-4 w-64 mx-auto rounded" />
+          </div>
+        )}
+
+        {/* Disconnected / Retry Notice */}
+        {!isBanned && !isConnected && !statusData.qr && !isConnecting && (
+          <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-4 text-center space-y-2">
+            <div className="flex items-center justify-center gap-2 text-amber-900 font-bold text-sm">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>تعذر الحصول على رمز QR حالياً</span>
+            </div>
+            <p className="text-xs text-amber-800 leading-relaxed">
+              يقوم السيرفر بإعادة محاولة الاتصال بخدمة واتساب تلقائياً. يمكنك الضغط على زر التحديث أو إعادة ضبط الجلسة بالأسفل لتوليد رمز جديد.
+            </p>
+            {statusData.lastError && (
+              <p className="text-[11px] font-mono text-amber-700/90 bg-white/70 rounded-lg px-2.5 py-1 inline-block" dir="ltr">
+                {statusData.lastError}
+              </p>
+            )}
           </div>
         )}
 

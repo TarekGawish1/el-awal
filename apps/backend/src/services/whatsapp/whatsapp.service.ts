@@ -35,7 +35,10 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
   private qrCode: string | null = null;
   private connectionStatus: ConnectionStatus = 'connecting';
   private connectedNumber: string | null = null;
+  private lastError: string | null = null;
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+  private socketEpoch = 0;
+  private consecutiveFailures = 0;
   private isDestroyed = false;
 
   // Ban tracking
@@ -49,7 +52,8 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
   private baileys: {
     makeWASocket: (opts: unknown) => unknown;
     DisconnectReason: Record<string, unknown>;
-    fetchLatestBaileysVersion: () => Promise<{ version: [number, number, number] }>;
+    fetchLatestBaileysVersion: () => Promise<{ version: [number, number, number]; isLatest: boolean; error?: unknown }>;
+    fetchLatestWaWebVersion: () => Promise<{ version: [number, number, number]; isLatest: boolean; error?: unknown }>;
     makeCacheableSignalKeyStore: (keys: unknown, logger: unknown) => unknown;
     delay: (ms: number) => Promise<void>;
   } | null = null;
@@ -73,19 +77,31 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       );
       return;
     }
+
+    const workerId = process.env.WORKER_ID;
+    if (workerId && workerId !== '1') {
+      this.logger.log(`Skipping WhatsApp socket init on non-primary Worker ${workerId}`);
+      return;
+    }
+
     const persisted = await this.banService.loadBanState();
     if (persisted.isBanned) {
       this.isBanned = true;
       this.banReason = persisted.banReason;
       this.bannedAt = persisted.bannedAt;
       this.connectionStatus = 'banned';
+      return;
     }
     await this.initSocket();
   }
 
   onModuleDestroy() {
     this.isDestroyed = true;
-    if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+    this.socketEpoch++;
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
     this.closeSocket();
   }
 
@@ -99,6 +115,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     isBanned: boolean;
     banReason?: string | null;
     bannedAt?: Date | null;
+    lastError?: string | null;
   } {
     return {
       connected: this.connectionStatus === 'open',
@@ -108,11 +125,13 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       isBanned: this.isBanned,
       banReason: this.banReason,
       bannedAt: this.bannedAt,
+      lastError: this.lastError,
     };
   }
 
   async resetSession(): Promise<{ success: boolean; message: string }> {
     this.logger.warn('🔄 Manually resetting WhatsApp session & clearing credentials for new number pairing...');
+    this.socketEpoch++;
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
@@ -125,15 +144,18 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     this.isBanned = false;
     this.banReason = null;
     this.bannedAt = null;
+    this.lastError = null;
+    this.consecutiveFailures = 0;
     this.connectionStatus = 'connecting';
     this.qrCode = null;
     this.connectedNumber = null;
 
-    setTimeout(() => {
+    this.reconnectTimeout = setTimeout(() => {
+      this.reconnectTimeout = null;
       if (!this.isDestroyed) {
-        this.initSocket();
+        void this.initSocket();
       }
-    }, 1000);
+    }, 250);
 
     return {
       success: true,
@@ -228,23 +250,87 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
 
   // ─── Internal Socket Lifecycle ─────────────────────────────────────────────
 
+  private async resolveWhatsAppVersion(): Promise<[number, number, number] | undefined> {
+    const { fetchLatestWaWebVersion, fetchLatestBaileysVersion } = this.baileys!;
+
+    let waWebResult: { version: [number, number, number]; isLatest: boolean; error?: unknown } | null = null;
+    if (typeof fetchLatestWaWebVersion === 'function') {
+      try {
+        waWebResult = await fetchLatestWaWebVersion();
+        if (waWebResult?.isLatest && Array.isArray(waWebResult.version)) {
+          this.logger.log(`Using live WA Web version: ${waWebResult.version.join('.')}`);
+          return waWebResult.version;
+        }
+      } catch (err) {
+        this.logger.warn('fetchLatestWaWebVersion failed; falling back to fetchLatestBaileysVersion', err);
+      }
+    }
+
+    if (typeof fetchLatestBaileysVersion === 'function') {
+      try {
+        const baileysResult = await fetchLatestBaileysVersion();
+        const candidates = [waWebResult?.version, baileysResult?.version].filter(
+          (v): v is [number, number, number] => Array.isArray(v) && v.length === 3,
+        );
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => (b[0] - a[0]) || (b[1] - a[1]) || (b[2] - a[2]));
+          this.logger.log(
+            `Using fallback WA version: ${candidates[0].join('.')} (baileysLatest=${baileysResult?.isLatest ?? false})`,
+          );
+          return candidates[0];
+        }
+      } catch (err) {
+        this.logger.warn('fetchLatestBaileysVersion failed; using Baileys built-in version', err);
+      }
+    }
+
+    return waWebResult?.version;
+  }
+
+  private scheduleReconnect(delayMs: number) {
+    if (this.isDestroyed) return;
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+    }
+    this.reconnectTimeout = setTimeout(() => {
+      this.reconnectTimeout = null;
+      if (!this.isDestroyed) {
+        void this.initSocket();
+      }
+    }, delayMs);
+  }
+
   private async initSocket() {
+    const epoch = ++this.socketEpoch;
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
     this.closeSocket();
+
+    if (!this.isBanned) {
+      this.connectionStatus = 'connecting';
+    }
+
     try {
       if (!this.baileys) {
         this.baileys = (await import('@whiskeysockets/baileys')) as unknown as typeof this.baileys;
       }
+      if (this.isDestroyed || epoch !== this.socketEpoch) return;
 
-      const { makeWASocket, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = this.baileys!;
-      const { version } = await fetchLatestBaileysVersion();
-      this.logger.log(`Baileys version: ${version.join('.')}`);
+      const { makeWASocket, makeCacheableSignalKeyStore } = this.baileys!;
+      const version = await this.resolveWhatsAppVersion();
+      if (this.isDestroyed || epoch !== this.socketEpoch) return;
 
       const { state, saveCreds } = await usePgAuthState(this.prisma);
+      if (this.isDestroyed || epoch !== this.socketEpoch) return;
+
       const P = await import('pino');
+      if (this.isDestroyed || epoch !== this.socketEpoch) return;
       const baileysLogger = P.default({ level: 'silent' });
 
       const sock = makeWASocket({
-        version,
+        ...(version ? { version } : {}),
         auth: {
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
@@ -266,6 +352,8 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       });
 
       sock.ev.on('connection.update', async (update: unknown) => {
+        if (this.isDestroyed || epoch !== this.socketEpoch) return;
+
         const { connection, lastDisconnect, qr } = update as {
           connection?: string;
           lastDisconnect?: {
@@ -279,17 +367,24 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
         };
 
         if (qr) {
+          this.consecutiveFailures = 0;
+          this.lastError = null;
           this.connectionStatus = 'qr';
           try {
-            this.qrCode = await QRCode.toDataURL(qr, { margin: 2, scale: 8 });
+            const qrDataUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 8 });
+            if (this.isDestroyed || epoch !== this.socketEpoch) return;
+            this.qrCode = qrDataUrl;
             this.logger.log('📱 New WhatsApp QR code generated as Data URL. Scan to pair.');
           } catch (qrErr) {
+            if (this.isDestroyed || epoch !== this.socketEpoch) return;
             this.logger.error('Failed to convert QR to Data URL, fallback to raw string', qrErr);
             this.qrCode = qr;
           }
         }
 
         if (connection === 'open') {
+          this.consecutiveFailures = 0;
+          this.lastError = null;
           this.connectionStatus = 'open';
           this.qrCode = null;
           this.isBanned = false;
@@ -304,6 +399,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
 
         if (connection === 'close') {
           this.closeSocket();
+          this.qrCode = null;
           this.connectedNumber = null;
 
           const err = lastDisconnect?.error as any;
@@ -331,6 +427,10 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
           }
 
           this.connectionStatus = 'close';
+          this.lastError = statusCode
+            ? `code=${statusCode}${err?.message ? ` (${err.message})` : ''}`
+            : (err?.message || 'Connection closed');
+
           const { DisconnectReason: DR } = (this.baileys || {}) as { DisconnectReason?: Record<string, unknown> };
           const isLoggedOut =
             (DR && statusCode === (DR.loggedOut as number)) ||
@@ -338,31 +438,41 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
           const isConnectionReplaced =
             (DR && statusCode === (DR.connectionReplaced as number)) ||
             statusCode === 440;
+          const isRestartRequired =
+            (DR && statusCode === (DR.restartRequired as number)) ||
+            statusCode === 515;
 
           if (isLoggedOut) {
+            this.consecutiveFailures = 0;
             this.logger.warn(`🔐 WhatsApp session logged out from mobile (code=${statusCode}). Clearing PG auth and generating fresh QR...`);
             await this.clearAuthSession();
+            this.scheduleReconnect(2_000);
+          } else if (isRestartRequired) {
+            this.consecutiveFailures = 0;
+            this.logger.log(`🔁 WhatsApp requested stream restart (code=${statusCode}). Reconnecting in 1s...`);
+            this.scheduleReconnect(1_000);
           } else if (isConnectionReplaced) {
             this.logger.warn(`⚠️ WhatsApp connection replaced by another instance/device (code=${statusCode}). Backing off reconnect for 30s without clearing auth keys.`);
-            if (!this.isDestroyed) {
-              this.reconnectTimeout = setTimeout(() => this.initSocket(), 30_000);
-            }
-            return;
+            this.scheduleReconnect(30_000);
           } else {
-            this.logger.warn(`🔄 WhatsApp disconnected (code=${statusCode}). Reconnecting in 5s...`);
-          }
-
-          if (!this.isDestroyed) {
-            this.reconnectTimeout = setTimeout(() => this.initSocket(), 5_000);
+            this.consecutiveFailures++;
+            const backoffMs = Math.min(30_000, 5_000 * Math.pow(2, Math.min(this.consecutiveFailures - 1, 3)));
+            this.logger.warn(
+              `🔄 WhatsApp disconnected (${this.lastError}). Reconnecting in ${backoffMs / 1000}s...`,
+            );
+            this.scheduleReconnect(backoffMs);
           }
         }
       });
     } catch (error) {
+      if (this.isDestroyed || epoch !== this.socketEpoch) return;
       this.logger.error('Failed to initialize WhatsApp socket', error);
       this.closeSocket();
-      if (!this.isDestroyed) {
-        this.reconnectTimeout = setTimeout(() => this.initSocket(), 10_000);
-      }
+      this.qrCode = null;
+      this.connectionStatus = 'close';
+      this.lastError = error instanceof Error ? error.message : 'Socket initialization failed';
+      this.consecutiveFailures++;
+      this.scheduleReconnect(10_000);
     }
   }
 
@@ -442,6 +552,8 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     this.isBanned = true;
     this.banReason = reason;
     this.bannedAt = new Date();
+    this.qrCode = null;
+    this.lastError = reason;
     this.connectionStatus = 'banned';
 
     await this.banService.saveBanState(this.banReason, this.bannedAt);
